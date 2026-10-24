@@ -3,10 +3,10 @@
 # =============================================================================
 # 飞牛OS存储空间自动化扩容脚本
 # 适用于ESXi虚拟化环境下的飞牛OS系统
-# 版本: 1.1
+# 版本: 1.2.2（增加独立系统根分区安全扩容入口）
 # 作者: AI Assistant
 # 日期: $(date +%Y-%m-%d)
-# 更新: 修复LVM逻辑卷路径问题，添加GPT分区表支持
+# 更新: 保留独立根分区扩容入口，修复 lsblk JSON 树形输出兼容性
 # =============================================================================
 
 # 颜色定义
@@ -30,6 +30,417 @@ LV_NAME=""
 PV_NAME=""
 TARGET_SIZE_BYTES=""
 TARGET_SIZE_HUMAN=""
+
+# =============================================================================
+# 系统根分区专用流程：/dev/sda2 -> /，与原有 /vol1 LVM 流程隔离。
+# 默认只预检。配置/原始扇区备份不是完整系统备份，不得自动回滚！
+# =============================================================================
+
+root_die() {
+    printf '\n[停止] %s\n' "$*" >&2
+    return 1
+}
+
+# 不解析交互 fdisk 表格，使用结构化数据及实际文件系统签名。
+root_inspect() {
+    python3 - "$@" <<'ROOT_PY'
+import json
+import re
+import struct
+import sys
+from pathlib import Path
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def load_state(directory):
+    d = Path(directory)
+    read = lambda name: json.loads((d / name).read_text())
+    version = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', (d / 'sfdisk-version').read_text())
+    require(version and tuple(map(int, version.groups(default='0'))) >= (2, 32, 0),
+            '需要 util-linux/sfdisk 2.32 或更新版本，拒绝旧版分区表工具。')
+    table = read('partition-table.json')['partitiontable']
+    mounts = read('mount.json')['filesystems']
+    require(len(mounts) == 1, '无法唯一识别根挂载点。')
+    mount = mounts[0]
+    require((d / 'root-device').read_text().strip() == '/dev/sda2',
+            '根目录并非直接来自 /dev/sda2；不处理 LVM、加密、RAID 或其他设备。')
+    require(mount['fstype'] in ('ext4', 'xfs'), '仅支持直接分区上的 ext4/xfs 根文件系统。')
+    require('rw' in mount['options'].split(','), '根文件系统不是可写挂载。')
+    require(table['device'] == '/dev/sda' and table['unit'] == 'sectors', '分区表设备或单位错误。')
+    require(table['label'] in ('gpt', 'dos') and table.get('id'), '分区表类型或磁盘标识未知。')
+    ss = int((d / 'sector-size').read_text())
+    total = int((d / 'disk-bytes').read_text())
+    kernel = int((d / 'partition-bytes').read_text())
+    require(ss in (512, 4096) and table.get('sectorsize') == ss, '逻辑扇区大小未知或不一致。')
+    require(total > 0 and total % ss == 0, '磁盘容量异常。')
+    require(table['label'] != 'dos' or total <= 2**41, '不自动处理大于 2 TiB 的 MBR 系统盘。')
+    parts = table['partitions']
+    require(len(parts) == 2 and {p['node'] for p in parts} == {'/dev/sda1', '/dev/sda2'},
+            '必须仅有 sda1 和 sda2；其他布局拒绝自动处理。')
+    parts = sorted(parts, key=lambda p: int(p['start']))
+    end = 0
+    for part in parts:
+        start, size = int(part['start']), int(part['size'])
+        require(start > 0 and size > 0 and start >= end, '存在无效或重叠分区。')
+        end = start + size
+        require(end <= total // ss, '分区超过磁盘边界。')
+        require(str(part['type']).lower() not in ('5', 'f', '85', '8e', '05', '0f'),
+                '不处理扩展分区或 LVM 类型。')
+    part = parts[-1]
+    require(part['node'] == '/dev/sda2', 'sda2 不是最后一个分区。')
+    require(str(part['type']).lower() != 'e6d6d379-f507-44c2-a23c-238f2a3df928',
+            '根分区带有 LVM 类型标记。')
+    if table['label'] == 'gpt':
+        require(int(table['firstlba']) <= int(parts[0]['start']), 'GPT 首个可用扇区异常。')
+        require(end - 1 <= int(table['lastlba']) < total // ss, 'GPT 可用扇区边界异常。')
+    devices = read('devices.json')['blockdevices']
+    require(len(devices) == 1, '无法唯一识别系统磁盘。')
+    disk = devices[0]
+    require(disk['path'] == '/dev/sda' and disk['type'] == 'disk' and not disk['ro'],
+            'sda 不是可写的普通磁盘。')
+    require(int(disk['size']) == total, '磁盘容量检测结果不一致。')
+    children = disk.get('children', [])
+    require(len(children) == 2 and {c['path'] for c in children} == {'/dev/sda1', '/dev/sda2'},
+            '块设备拓扑与分区表不一致。')
+    device = next(c for c in children if c['path'] == '/dev/sda2')
+    require(device['type'] == 'part' and not device['ro'] and not device.get('children'),
+            'sda2 不是独立可写分区，或存在其他映射层。')
+    require(int(device['size']) == kernel, '内核容量检测不一致。')
+    require(device['fstype'] == mount['fstype'], '挂载与设备文件系统类型不一致。')
+    signature = dict(line.split('=', 1) for line in (d / 'signature').read_text().splitlines() if '=' in line)
+    require(signature.get('TYPE') == mount['fstype'] and signature.get('UUID'), '无法确认根分区签名。')
+    require(signature['UUID'] == device.get('uuid') and device.get('partuuid'), 'UUID/PARTUUID 缺失或不一致。')
+    return dict(table=table, part=part, ss=ss, disk_bytes=total, kernel_bytes=kernel,
+                fstype=mount['fstype'], uuid=signature['UUID'], partuuid=device['partuuid'])
+
+
+def make_plan(directory, output, rc):
+    state = load_state(directory)
+    part, ss = state['part'], state['ss']
+    start, old = int(part['start']), int(part['size'])
+    require(state['kernel_bytes'] == old * ss,
+            '分区表与内核容量不同步。不要扩文件系统；先复核，必要时重启后重新预检。')
+    text = Path(output).read_text()
+    if rc == 0:
+        matches = re.findall(r'^CHANGE: partition=(\d+) start=(\d+) old: size=(\d+) '
+                             r'end=(\d+) new: size=(\d+) end=(\d+)\s*$', text, re.M)
+        require(len(matches) == 1, '无法可靠解析 growpart 预演结果，不猜测执行。')
+        number, pstart, pold, old_end, new, new_end = map(int, matches[0])
+        require((number, pstart, pold) == (2, start, old), '预演目标或起始位置不符。')
+        require(old_end in (start + old - 1, start + old), '预演原分区边界不一致。')
+        require(new > old and new_end == start + new - 1, '预演不是单纯向后扩分区。')
+        require(new_end < state['disk_bytes'] // ss, '预演目标越过磁盘末尾。')
+    else:
+        require(rc == 1 and re.search(r'^NOCHANGE:', text, re.M), 'growpart 预演失败，不是正常的无空闲空间。')
+        require(state['disk_bytes'] - (start + old) * ss <= 8 * 1024**2,
+                '尾部仍有明显空闲空间但工具无法扩容，请人工检查。')
+        new = old
+    plan = dict(fstype=state['fstype'], sector_size=ss, start=start,
+                old_size=old, new_size=new, disk_bytes=state['disk_bytes'])
+    Path(directory, 'plan.json').write_text(json.dumps(plan, indent=2) + '\n')
+    print(f"{state['fstype']} {ss} {start} {old} {new} {state['disk_bytes']}")
+
+
+def verify(before_dir, after_dir, expected):
+    before, after = load_state(before_dir), load_state(after_dir)
+    for key in ('ss', 'disk_bytes', 'fstype', 'uuid', 'partuuid'):
+        require(before[key] == after[key], f'扩容前后 {key} 意外变化！')
+    a, b = before['table'], after['table']
+    for key in set(a) | set(b):
+        if key not in ('partitions', 'lastlba'):
+            require(a.get(key) == b.get(key), f'分区表字段 {key} 意外变化！')
+    if a['label'] == 'gpt':
+        require(int(b['lastlba']) >= int(a['lastlba']), 'GPT 可用边界缩小！')
+    old_parts = {p['node']: p for p in a['partitions']}
+    new_parts = {p['node']: p for p in b['partitions']}
+    require(old_parts.keys() == new_parts.keys(), '分区列表意外变化！')
+    for node, old in old_parts.items():
+        new = new_parts[node]
+        if node == '/dev/sda2':
+            require({k: v for k, v in old.items() if k != 'size'} ==
+                    {k: v for k, v in new.items() if k != 'size'},
+                    'sda2 起始扇区、类型、UUID、名称或属性发生变化！')
+            require(int(new['size']) == expected >= int(old['size']), '实际容量与计划不一致！')
+        else:
+            require(old == new, 'sda1 意外变化！不要自动回滚或重启，请保留日志人工检查。')
+    print('核对通过：sda1 未变，sda2 起始位置、类型及标识未变，仅允许容量增加。')
+
+
+
+def check_filesystem(fs, filename, partition_bytes, strict, before_bytes, must_grow):
+    text = Path(filename).read_text()
+    if fs == 'ext4':
+        count = re.search(r'^Block count:\s*(\d+)\s*$', text, re.M)
+        block = re.search(r'^Block size:\s*(\d+)\s*$', text, re.M)
+        state = re.search(r'^Filesystem state:\s*(.+)$', text, re.M)
+        require(state and 'error' not in state[1].lower(), 'ext4 存在错误或状态未知，请先离线检查修复。')
+        require(count and block, '无法读取 ext4 原生块数和块大小。')
+        size, block_size = int(count[1]) * int(block[1]), int(block[1])
+        tolerance = block_size
+    else:
+        data = re.search(r'^data\s*=\s*bsize=(\d+)\s+blocks=(\d+)', text, re.M)
+        require(data and re.search(r'^log\s*=\s*internal', text, re.M),
+                '无法确认 XFS 几何信息或 XFS 使用外部日志设备。')
+        require(re.search(r'^realtime\s*=\s*none', text, re.M), '不处理带实时设备的 XFS。')
+        block_size, count = map(int, data.groups())
+        size, tolerance = block_size * count, 16 * 1024**2
+    require(0 < size <= partition_bytes and block_size >= 512, '文件系统容量超出分区边界。')
+    require(size >= before_bytes, '文件系统容量意外缩小。')
+    if strict:
+        require(partition_bytes - size < tolerance, '文件系统尚未充分利用扩展后的分区，请保留日志复核。')
+        require(not must_grow or size > before_bytes, '分区扩大了，但文件系统容量没有增加。')
+    print(size)
+
+
+def backup_sectors(directory):
+    d = Path(directory)
+    state = load_state(d / 'before')
+    total, ss = state['disk_bytes'], state['ss']
+    with open('/dev/sda', 'rb', buffering=0) as disk:
+        regions = [('disk-head.bin', 0, min(1024**2, total)),
+                   ('disk-tail.bin', max(0, total - 1024**2), min(1024**2, total))]
+        if state['table']['label'] == 'gpt':
+            disk.seek(ss)
+            header = disk.read(ss)
+            require(header[:8] == b'EFI PART', 'GPT 主表签名无效，无法备份。')
+            backup_lba = struct.unpack_from('<Q', header, 32)[0]
+            require(1 < backup_lba < total // ss, 'GPT 旧备份表位置无效。')
+            offset = max(0, (backup_lba + 1) * ss - 1024**2)
+            regions.append(('gpt-original-tail.bin', offset, (backup_lba + 1) * ss - offset))
+        manifest = []
+        for name, offset, count in regions:
+            disk.seek(offset)
+            data = disk.read(count)
+            require(len(data) == count, '原始扇区读取不完整。')
+            (d / name).write_bytes(data)
+            manifest.append(dict(file=name, offset_bytes=offset, size_bytes=count))
+        (d / 'raw-sectors.json').write_text(json.dumps(manifest, indent=2) + '\n')
+
+
+try:
+    action, *args = sys.argv[1:]
+    if action == 'plan':
+        make_plan(args[0], args[1], int(args[2]))
+    elif action == 'verify':
+        verify(args[0], args[1], int(args[2]))
+    elif action == 'fs-check':
+        check_filesystem(args[0], args[1], *map(int, args[2:]))
+    elif action == 'backup-sectors':
+        backup_sectors(args[0])
+    else:
+        raise ValueError('未知检查操作。')
+except (ValueError, KeyError, TypeError, OSError, StopIteration, struct.error) as error:
+    print(f'[安全检查失败] {error}', file=sys.stderr)
+    sys.exit(1)
+ROOT_PY
+}
+
+root_capture_state() {
+    local dest="$1" source
+    mkdir -p -- "$dest"
+    source=$(findmnt --noheadings --output SOURCE --mountpoint /)
+    readlink -e -- "$source" > "$dest/root-device"
+    findmnt --json --mountpoint / --output SOURCE,FSTYPE,OPTIONS > "$dest/mount.json"
+    # JSON 的 children 依赖树形输出；不能省略 NAME/--tree，否则部分版本会平铺设备。
+    lsblk --bytes --json --tree --paths --output NAME,PATH,TYPE,SIZE,FSTYPE,UUID,PARTUUID,RO /dev/sda > "$dest/devices.json"
+    sfdisk --version > "$dest/sfdisk-version"
+    sfdisk --json /dev/sda > "$dest/partition-table.json"
+    sfdisk --dump /dev/sda > "$dest/partition-table.sfdisk"
+    blockdev --getsize64 /dev/sda > "$dest/disk-bytes"
+    blockdev --getsize64 /dev/sda2 > "$dest/partition-bytes"
+    blockdev --getss /dev/sda > "$dest/sector-size"
+    blkid -p -o export /dev/sda2 > "$dest/signature"
+    df -B1 / > "$dest/df.txt"
+}
+
+root_capture_fs_geometry() {
+    if [[ "$1" == ext4 ]]; then
+        dumpe2fs -h /dev/sda2 > "$2"
+    else
+        xfs_growfs -n / > "$2"
+    fi
+}
+
+root_check_device_nodes() {
+    [[ -b /dev/sda && -b /dev/sda2 ]] || root_die '找不到 /dev/sda 或 /dev/sda2 块设备。'
+}
+
+root_expand_help() {
+    cat <<'ROOT_HELP'
+系统根分区扩容（仅 /dev/sda2 -> /，不走 /vol1 的 LVM 扩容）：
+  sudo bash fnos_storage_expand.sh --root
+  sudo bash fnos_storage_expand.sh --root --dry-run
+  sudo bash fnos_storage_expand.sh --root --apply
+  sudo bash fnos_storage_expand.sh --root --apply --backup-dir /其他已挂载磁盘/备份目录
+
+默认只预检和 growpart 预演，不修改分区或文件系统。
+--apply 必须从交互终端运行，并确认已完成可恢复的完整系统盘备份。
+默认配置备份目录：/vol1/fnos-root-expand-backups，不能位于 sda 上。
+只支持 sda1+sda2、sda2 直接挂载 /、ext4/xfs，其他布局安全退出。
+不格式化，不走原有删建分区/LVM/自动恢复流程，不自动重启。
+配置及原始扇区备份不是完整系统备份；扩容后绝不能盲目还原旧分区表。
+内核容量未更新时，先复核日志，必要时重启，再从 --root 预检开始。
+ROOT_HELP
+}
+
+# 严格错误处理仅限此子 shell，保留原有 LVM 功能的 shell 语义。
+root_expand_main() (
+    set -Eeuo pipefail
+    export LC_ALL=C GROWPART_RESIZER=sfdisk PYTHONIOENCODING=utf-8
+    umask 077
+    local mode=dry-run backup_base=/vol1/fnos-root-expand-backups
+    local work='' backup='' stage='参数检查' cmd rc fs ss start old_size new_size disk_bytes
+    local grow_rc=0 answer backup_source backup_fs ancestors actual_bytes baseline fs_before must_grow=0
+    trap 'rc=$?; if [[ -n "$work" ]]; then rm -rf -- "$work"; fi; exit "$rc"' EXIT
+    trap 'rc=$?; printf "\n[停止] 阶段：%s，退出码：%s。未自动回滚或重启。\n配置备份（若已创建）：%s\n" "$stage" "$rc" "${backup:-尚未创建}" >&2; exit "$rc"' ERR
+    while (($#)); do
+        case "$1" in
+            --apply)
+                [[ "$mode" != explicit-dry-run ]] || root_die '--apply 与 --dry-run 不能同时使用。'
+                mode=apply ;;
+            --dry-run)
+                [[ "$mode" != apply ]] || root_die '--apply 与 --dry-run 不能同时使用。'
+                mode=explicit-dry-run ;;
+            --backup-dir)
+                (($# >= 2)) || root_die '--backup-dir 缺少目录。'
+                backup_base="$2"; shift ;;
+            --help|-h) root_expand_help; exit 0 ;;
+            *) root_die "未知系统盘选项：$1" ;;
+        esac
+        shift
+    done
+    [[ $(uname -s) == Linux ]] || root_die '此入口只能在飞牛 Linux 本机运行。'
+    ((EUID == 0)) || root_die '请使用 sudo bash 执行预检/扩容。'
+    for cmd in python3 findmnt lsblk sfdisk blockdev blkid growpart readlink df mktemp flock tee sha256sum sync stat cp mountpoint grep find sort xargs; do
+        command -v "$cmd" >/dev/null || root_die "缺少命令 $cmd。飞牛通常需安装 cloud-guest-utils、util-linux、python3；脚本不会自动安装软件。"
+    done
+    root_check_device_nodes
+    exec 9>/run/lock/fnos-root-expand.lock
+    flock -n 9 || root_die '另一个系统盘检查/扩容实例正在运行。'
+    work=$(mktemp -d /tmp/fnos-root-check.XXXXXXXX)
+    stage='只读预检'
+    root_capture_state "$work/before"
+    rc=0
+    growpart --dry-run --fudge 1048576 /dev/sda 2 > "$work/growpart-preview.txt" 2>&1 || rc=$?
+    if root_inspect plan "$work/before" "$work/growpart-preview.txt" "$rc" > "$work/plan-values"; then
+        :
+    else
+        # 预检目录退出时会清理，先显示原始错误，避免丢掉关键诊断信息。
+        cat "$work/growpart-preview.txt" >&2
+        root_die '只读预检未通过，未修改分区或文件系统。'
+    fi
+    read -r fs ss start old_size new_size disk_bytes < "$work/plan-values"
+    case "$fs" in
+        ext4) cmd=resize2fs ;;
+        xfs) cmd=xfs_growfs ;;
+        *) root_die '文件系统不支持。' ;;
+    esac
+    command -v "$cmd" >/dev/null || root_die "缺少 $cmd；ext4 安装 e2fsprogs，XFS 安装 xfsprogs。"
+    if [[ "$fs" == ext4 ]]; then
+        command -v dumpe2fs >/dev/null || root_die '缺少 dumpe2fs，请安装 e2fsprogs。'
+    fi
+    root_capture_fs_geometry "$fs" "$work/before/filesystem-geometry.txt"
+    fs_before=$(root_inspect fs-check "$fs" "$work/before/filesystem-geometry.txt" "$((old_size * ss))" 0 0 0)
+    printf '\n[系统盘扩容计划]\n目标：/dev/sda2 -> /（%s）\n' "$fs"
+    printf '逻辑扇区：%s 字节；起始扇区：%s（必须不变）\n' "$ss" "$start"
+    python3 - "$old_size" "$new_size" "$ss" <<'SIZE_PY'
+import sys
+a, b, s = map(int, sys.argv[1:])
+print(f'分区容量：{a*s/2**30:.3f} GiB -> {b*s/2**30:.3f} GiB，增加 {(b-a)*s/2**30:.3f} GiB')
+SIZE_PY
+    printf 'sda1 保持不变；不修改 sdb 分区及 /vol1 的 LVM 配置。\n'
+    if ((new_size == old_size)); then
+        printf '分区已无明显可扩空间；正式执行时仅扩文件系统，可用于中断后续跑。\n'
+    fi
+    if [[ "$mode" != apply ]]; then
+        printf '\n[预检通过] 未修改分区/文件系统。正式执行：\n'
+        printf '  sudo bash %q --root --apply\n' "$0"
+        printf '请先完成可恢复的完整系统盘备份；配置备份不能代替它。\n'
+        exit 0
+    fi
+    stage='备份前人工确认'
+    printf '\n[重要] 无法承诺零风险。先关机完成可恢复的系统盘完整备份（虚拟机需备份完整系统盘及配置）。\n'
+    printf '配置备份默认放 /vol1，不复制整个系统；不提供自动回滚或强制缩分区。\n'
+    read -r -p '已经完成可恢复的完整备份才输入 BACKUP-READY：' answer </dev/tty
+    [[ "$answer" == BACKUP-READY ]] || root_die '未确认完整备份，取消。'
+    read -r -p '确认目标请输入 EXPAND /dev/sda2：' answer </dev/tty
+    [[ "$answer" == 'EXPAND /dev/sda2' ]] || root_die '目标确认不匹配，取消。'
+    stage='独立磁盘配置备份'
+    [[ "$backup_base" == /* ]] || root_die '备份目录必须是绝对路径。'
+    if [[ "$backup_base" == /vol1/* ]]; then
+        mountpoint -q /vol1 || root_die '/vol1 未挂载，不能误写到系统盘。'
+    fi
+    mkdir -p -- "$backup_base"
+    backup_base=$(readlink -e -- "$backup_base")
+    [[ $(stat -c %d -- "$backup_base") != $(stat -c %d /) ]] || root_die '备份与根目录处于同一文件系统。'
+    backup_source=$(findmnt --noheadings --output SOURCE --target "$backup_base")
+    backup_source=${backup_source%%\[*}
+    backup_source=$(readlink -e -- "$backup_source")
+    [[ -b "$backup_source" ]] || root_die '配置备份必须位于独立持久块设备文件系统。'
+    backup_fs=$(findmnt --noheadings --output FSTYPE --target "$backup_base")
+    [[ "$backup_fs" != tmpfs && "$backup_fs" != ramfs && "$backup_fs" != overlay ]] || root_die '备份不是持久存储。'
+    ancestors=$(lsblk --inverse --list --noheadings --paths --output PATH "$backup_source")
+    if grep -Fxq /dev/sda <<< "$ancestors"; then
+        root_die '备份设备依赖 sda，请换另一块磁盘。'
+    fi
+    backup=$(mktemp -d "$backup_base/expand-$(date +%Y%m%d-%H%M%S)-XXXXXXXX")
+    exec > >(tee -a "$backup/run.log") 2>&1
+    printf '配置备份：%s\n' "$backup"
+    cp -a -- "$work/before" "$backup/before"
+    cp -- "$work/growpart-preview.txt" "$backup/growpart-preview.txt"
+    cp -- "$work/before/plan.json" "$backup/plan.json"
+    cp -- /etc/fstab "$backup/fstab"
+    if [[ -f "${BASH_SOURCE[0]}" ]]; then cp -- "${BASH_SOURCE[0]}" "$backup/script.sh"; fi
+    root_inspect backup-sectors "$backup"
+    printf '%s\n' '仅用于专业人工恢复分析，不是完整系统备份。' \
+        '文件系统扩容后，不得直接还原旧分区表/原始扇区，可能截断文件系统！' > "$backup/README-DO-NOT-AUTO-RESTORE.txt"
+    (cd "$backup"; find . -type f ! -name run.log ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS; sha256sum -c SHA256SUMS)
+    sync
+    stage='写盘前再次核对'
+    root_capture_state "$work/recheck"
+    root_inspect verify "$backup/before" "$work/recheck" "$old_size"
+    actual_bytes=$(blockdev --getsize64 /dev/sda2)
+    ((actual_bytes == old_size * ss)) || root_die '确认期间内核容量变化，停止。'
+    baseline="$backup/before"
+    if ((new_size > old_size)); then
+        stage='扩展 sda2 分区末尾'
+        growpart --fudge 1048576 --update on /dev/sda 2 > "$backup/growpart-apply.txt" 2>&1 || grow_rc=$?
+        cat "$backup/growpart-apply.txt"
+        sync
+        stage='核对实际分区表及内核容量'
+        root_capture_state "$backup/after-partition"
+        root_inspect verify "$baseline" "$backup/after-partition" "$new_size"
+        actual_bytes=$(blockdev --getsize64 /dev/sda2)
+        if ((actual_bytes != new_size * ss)); then
+            root_die '分区表已扩大但内核未更新。未扩文件系统；复核日志，必要时重启后重新运行 --root 预检，再 --root --apply 续跑。'
+        fi
+        ((grow_rc == 0)) || root_die 'growpart 报错，即使分区表核对通过仍停止。检查日志后重新预检，不自动回滚。'
+        sfdisk --verify /dev/sda
+    fi
+    stage='扩展根文件系统'
+    if ((new_size > old_size)); then must_grow=1; fi
+    if [[ "$fs" == ext4 ]]; then
+        resize2fs /dev/sda2
+    else
+        xfs_growfs -d /
+    fi
+    sync
+    stage='最终验证'
+    root_capture_state "$backup/after-filesystem"
+    root_inspect verify "$baseline" "$backup/after-filesystem" "$new_size"
+    actual_bytes=$(blockdev --getsize64 /dev/sda2)
+    ((actual_bytes == new_size * ss)) || root_die '最终内核容量与计划不一致。'
+    root_capture_fs_geometry "$fs" "$backup/after-filesystem/filesystem-geometry.txt"
+    root_inspect fs-check "$fs" "$backup/after-filesystem/filesystem-geometry.txt" "$actual_bytes" 1 "$fs_before" "$must_grow" > "$backup/after-filesystem/filesystem-bytes"
+    printf '\n[完成] 系统根分区扩容及标识核对通过。\n'
+    df -hT /
+    lsblk --output NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS /dev/sda
+    printf '\n配置备份和日志：%s\n未自动重启，重启正常与否仍需后续实际验证。\n' "$backup"
+)
 
 # =============================================================================
 # 工具函数
@@ -737,7 +1148,7 @@ cleanup_and_summary() {
 main() {
     echo -e "${BLUE}"
     echo "=============================================="
-    echo "    飞牛OS存储空间自动化扩容脚本 v1.1"
+    echo "    飞牛OS存储空间自动化扩容脚本 v1.2.2"
     echo "=============================================="
     echo -e "${NC}"
     
@@ -1191,23 +1602,26 @@ show_backup_menu() {
 show_main_menu() {
     echo -e "${BLUE}"
     echo "=============================================="
-    echo "    飞牛OS存储空间自动化扩容脚本 v1.1"
+    echo "    飞牛OS存储空间自动化扩容脚本 v1.2.2"
     echo "=============================================="
     echo -e "${NC}"
     
     echo ""
     print_info "请选择功能:"
-    echo "1. 存储空间扩容"
-    echo "2. 备份恢复管理"
-    echo "3. 干运行检测"
+    echo "1. /vol1 数据存储扩容（原有 LVM 流程，不是系统盘）"
+    echo "2. 原有配置备份恢复管理（不是整盘备份，勿用于根分区扩容回滚）"
+    echo "3. /vol1 LVM 干运行检测"
     echo "4. 退出"
+    echo "5. 系统盘 sda2 只读预检（你的系统盘需求请选此项）"
+    echo "6. 系统盘 sda2 正式扩容（必须先完整备份）"
     echo ""
-    read -p "请输入选项 (1-4): " main_choice
+    read -r -p "请输入选项 (1-6): " main_choice
     
     case $main_choice in
         1)
             print_info "开始存储空间扩容..."
-            return 1  # 返回1表示执行扩容
+            main
+            return $?
             ;;
         2)
             show_backup_menu
@@ -1225,6 +1639,14 @@ show_main_menu() {
         4)
             print_info "退出程序"
             exit 0
+            ;;
+        5)
+            root_expand_main --dry-run
+            return $?
+            ;;
+        6)
+            root_expand_main --apply
+            return $?
             ;;
         *)
             print_error "无效选项，请重新选择"
@@ -1310,18 +1732,22 @@ show_dry_run_status() {
 # =============================================================================
 
 # 检查参数
-if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
+if [[ "${1:-}" == "--help" ]] || [[ "${1:-}" == "-h" ]]; then
     echo "飞牛OS存储空间自动化扩容脚本"
     echo ""
     echo "用法: $0 [选项]"
     echo ""
     echo "选项:"
     echo "  -h, --help     显示此帮助信息"
-    echo "  --dry-run      仅检测配置，不执行实际操作"
+    echo "  --root         系统盘 sda2 扩容入口（默认只预检）"
+    echo "  --root --apply 正式扩系统根分区，必须备份并人工确认"
+    echo "  --dry-run      仅检测 /vol1 的 LVM 存储配置"
     echo "  --menu         显示功能选择菜单"
-    echo "  --backup       进入备份恢复管理"
+    echo "  --backup       原有配置备份恢复工具（不是系统镜像）"
     echo ""
-    echo "备份恢复命令:"
+    root_expand_help
+    echo ""
+    echo "备份恢复命令（原有 LVM 工具，不用于回滚根分区扩容）:"
     echo "  --backup create [目录]        创建备份"
     echo "  --backup restore <目录>       恢复备份"
     echo "  --backup list [搜索目录]      列出备份"
@@ -1330,7 +1756,7 @@ if [[ "$1" == "--help" ]] || [[ "$1" == "-h" ]]; then
     echo ""
     echo "注意事项:"
     echo "1. 请确保已在ESXi中扩容虚拟磁盘"
-    echo "2. 建议在执行前创建虚拟机快照"
+    echo "2. 系统盘扩容前必须完成可恢复的整盘备份，快照不能代替独立备份"
     echo "3. 此脚本需要root权限运行"
     echo ""
     echo "项目地址: https://github.com/3377/fnos_storage_expand"
@@ -1340,6 +1766,11 @@ fi
 
 # 处理命令行参数
 case "${1:-}" in
+    "--root")
+        shift
+        root_expand_main "$@"
+        exit $?
+        ;;
     "--dry-run")
         print_info "干运行模式：仅检测配置"
         check_environment
@@ -1349,12 +1780,9 @@ case "${1:-}" in
         exit 0
         ;;
     "--menu")
-        # 显示主菜单
-        if show_main_menu; then
-            # 如果返回1，表示用户选择了扩容功能
-            main "$@"
-        fi
-        exit 0
+        # 显示主菜单，菜单自身执行对应流程
+        show_main_menu
+        exit $?
         ;;
     "--backup")
         # 备份恢复功能
@@ -1401,14 +1829,11 @@ case "${1:-}" in
         ;;
     "")
         # 无参数时显示主菜单
-        if show_main_menu; then
-            # 如果返回1，表示用户选择了扩容功能
-            main "$@"
-        fi
-        exit 0
+        show_main_menu
+        exit $?
         ;;
     *)
-        # 其他参数或直接执行扩容
-        main "$@"
+        printf '未知参数：%s。使用 --help 查看帮助；系统盘请用 --root。\n' "$1" >&2
+        exit 2
         ;;
 esac 
